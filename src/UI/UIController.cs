@@ -539,9 +539,6 @@ namespace LiteMonitor
         {
             try
             {
-                // 硬件就绪：恢复用户设置的正常刷新周期
-                _timer.Interval = Math.Max(80, _cfg.RefreshMs);
-
                 void Fire()
                 {
                     if (!_form.IsDisposed) Tick();
