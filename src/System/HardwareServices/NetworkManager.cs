@@ -130,12 +130,14 @@ namespace LiteMonitor.src.SystemServices
                 hw.Update();
                 AccumulateTraffic(hw, cfg, timeDelta);
             }
-            else if (isStartupPhase || IsUnusableNetworkHardware(hw))
+            else if (isStartupPhase)
             {
                 return;
             }
             else if (isSlowScanTick)
             {
+                // 低优先级网卡（含虚拟/未连接/特殊共享网卡）也低频刷新读数，
+                // 供 GetBestValue 在「没有任何常规可用网卡」时做兜底选优（如 PPPoE 拨号、蓝牙共享网络）。
                 hw.Update();
             }
         }
@@ -301,10 +303,17 @@ namespace LiteMonitor.src.SystemServices
             double bestScore = double.MinValue;
             ISensor? bestTarget = null;
 
+            // [Fix] 兜底候选：如果整机没有任何「常规可用网卡」（例如只走蓝牙共享网络等被关键字判为虚拟的通道），
+            // 只要它有真实流量就允许选用，避免网速恒 0。
+            IHardware? fallbackHw = null;
+            double fallbackScore = 0.1;
+            ISensor? fallbackTarget = null;
+
             foreach (var hw in computer.Hardware.Where(h => h.HardwareType == HardwareType.Network))
             {
                 // [Fix] 用真实网卡信息（Description / 连接状态）判定虚拟网卡，而非仅凭连接名
-                double penalty = IsUnusableNetworkHardware(hw) ? -1e9 : 0;
+                bool unusable = IsUnusableNetworkHardware(hw);
+                double penalty = unusable ? -1e9 : 0;
                 ISensor? up = null, down = null;
                 foreach (var s in hw.Sensors)
                 {
@@ -313,17 +322,34 @@ namespace LiteMonitor.src.SystemServices
                     if (_downKW.Any(k => SensorMap.Has(s.Name, k))) down ??= s;
                 }
                 if (up == null && down == null) continue;
-                double score = (up?.Value ?? 0) + (down?.Value ?? 0) + penalty;
+                double baseScore = (up?.Value ?? 0) + (down?.Value ?? 0);
+                double score = baseScore + penalty;
                 if (score > bestScore)
                 {
                     bestScore = score;
                     bestHw = hw;
                     bestTarget = (key == "NET.Up") ? up : down;
                 }
+
+                if (unusable && baseScore > fallbackScore)
+                {
+                    fallbackScore = baseScore;
+                    fallbackHw = hw;
+                    fallbackTarget = (key == "NET.Up") ? up : down;
+                }
             }
 
-            // D. 更新缓存（只接受可用的真实网卡；别把自动选优锁到虚拟/未连接网卡上）
-            if (bestHw != null && bestScore > -1e8)
+            bool accepted = bestHw != null && bestScore > -1e8;
+            if (!accepted && fallbackHw != null)
+            {
+                bestHw = fallbackHw;
+                bestScore = fallbackScore;
+                bestTarget = fallbackTarget;
+                accepted = true;
+            }
+
+            // D. 更新缓存（优先可用的真实网卡；别把自动选优锁到无流量的虚拟/未连接网卡上）
+            if (accepted && bestHw != null)
             {
                 _cachedNetHw = bestHw;
                 _lastNetScan = DateTime.Now;
@@ -636,7 +662,11 @@ namespace LiteMonitor.src.SystemServices
             lock (_nicCacheLock) _nicById.TryGetValue(id, out nic);
             if (nic == null) return false;
 
-            if (IsVirtualNetwork(nic.Description ?? "") || IsVirtualNetwork(nic.Name ?? "")) return true;
+            // [Fix] PPPoE 宽带拨号（描述通常是 "WAN Miniport (PPPOE)"，类型为 Ppp）是真实上网通道，
+            // 不能被 "wan miniport" 关键字误杀，仍按连接状态判断。
+            bool isPpp = nic.NetworkInterfaceType == NetworkInterfaceType.Ppp;
+
+            if (!isPpp && (IsVirtualNetwork(nic.Description ?? "") || IsVirtualNetwork(nic.Name ?? ""))) return true;
             if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
                 nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
             if (nic.OperationalStatus != OperationalStatus.Up) return true;
