@@ -262,9 +262,14 @@ namespace LiteMonitor
 
                 // [特殊保留] 网速/硬盘仍需强制 "MB"，防止 GetUnitStr 返回 "KB" 导致宽度不够出现抖动
                 var type = MetricUtils.GetType(item.Key);
-                if (type == MetricType.DataSpeed || type == MetricType.DataSize)
+                if (type == MetricType.DataSpeed)
                 {
-                    rawUnit = "MB"; 
+                    // [需求] 任务栏/横条模式 DataSpeed 默认单位带 /s，测量样本同步带上避免宽度不足
+                    rawUnit = "MB/s";
+                }
+                else if (type == MetricType.DataSize)
+                {
+                    rawUnit = "MB";
                 }
             }
 

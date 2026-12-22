@@ -209,8 +209,8 @@ namespace LiteMonitor.src.Core
                 // 仅 SettingsPanel 和 SettingsTaskbar 返回占位符
                 if (context == UnitContext.SettingsPanel || context == UnitContext.SettingsTaskbar)
                 {
-                    if (type == MetricType.DataSpeed)
-                        return context == UnitContext.SettingsTaskbar ? "{u}" : "{u}/s";
+                    // [需求] 任务栏/横条模式下的硬盘读写、上传下载默认单位也带 /s
+                    if (type == MetricType.DataSpeed) return "{u}/s";
                     return "{u}";
                 }
 
@@ -220,8 +220,8 @@ namespace LiteMonitor.src.Core
                 int decimals = (context == UnitContext.Taskbar) ? 0 : -1;
                 string u = FormatDataSizeParts(value ?? 0, decimals).unit;
                 
-                if (type == MetricType.DataSpeed)
-                    return context == UnitContext.Taskbar ? u : u + "/s";
+                // [需求] 任务栏/横条模式 DataSpeed 默认带 /s（与设置页默认 "{u}/s" 一致）
+                if (type == MetricType.DataSpeed) return u + "/s";
                 
                 return u;
             }
