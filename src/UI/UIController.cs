@@ -41,6 +41,8 @@ namespace LiteMonitor
             _cfg = cfg;
             _form = form;
             _mon = new HardwareMonitor(cfg);
+            _mon.OnInitialized += OnMonitorInitialized;
+            if (_mon.IsInitialHardwareReady) OnMonitorInitialized();
 
             _layout = new UILayout(ThemeManager.Current);
 
@@ -175,6 +177,7 @@ namespace LiteMonitor
         }
 
         private bool _busy = false;
+        private bool _firstValueFillDone = false;
 
         private async void Tick()
         {
@@ -184,6 +187,8 @@ namespace LiteMonitor
             try
             {
                 await Task.Run(() => _mon.UpdateAll());
+
+                bool anyValue = false;
 
                 // ① 更新竖屏 items
                 foreach (var g in _groups)
@@ -199,7 +204,13 @@ namespace LiteMonitor
                         else
                         {
                             it.Value = _mon.Get(it.Key);
-                            it.TickSmooth(_cfg.AnimationSpeed);
+                            if (it.Value.HasValue)
+                            {
+                                // [Optimization] 首屏第一次拿到数据直接显示真实值，不做缓动
+                                if (!_firstValueFillDone) it.DisplayValue = it.Value.Value;
+                                else it.TickSmooth(_cfg.AnimationSpeed);
+                                anyValue = true;
+                            }
                         }
                     }
 
@@ -220,7 +231,12 @@ namespace LiteMonitor
                         else 
                         {
                             it.Value = _mon.Get(it.Key);
-                            it.TickSmooth(_cfg.AnimationSpeed);
+                            if (it.Value.HasValue)
+                            {
+                                if (!_firstValueFillDone) it.DisplayValue = it.Value.Value;
+                                else it.TickSmooth(_cfg.AnimationSpeed);
+                                anyValue = true;
+                            }
                         }
                     }
                     UpdateItem(col.Top);
@@ -229,6 +245,8 @@ namespace LiteMonitor
                 
                 foreach (var col in _hxColsHorizontal) UpdateCol(col);
                 foreach (var col in _hxColsTaskbar) UpdateCol(col);
+
+                if (!_firstValueFillDone && anyValue) _firstValueFillDone = true;
 
                 HardwareHistoryLogger.RecordSnapshot(_cfg, key => _mon.Get(key));
  
@@ -504,8 +522,39 @@ namespace LiteMonitor
                 _cfg.LastAlertTime = DateTime.Now;
             }
         }
+        /// <summary>
+        /// [Optimization] 硬件首屏类别就绪时立即刷新一次，避免干等第一个 RefreshMs 周期。
+        /// </summary>
+        private void OnMonitorInitialized()
+        {
+            try
+            {
+                void Fire()
+                {
+                    if (!_form.IsDisposed) Tick();
+                }
+
+                if (_form.IsHandleCreated)
+                {
+                    _form.BeginInvoke(new Action(Fire));
+                }
+                else
+                {
+                    EventHandler? onCreated = null;
+                    onCreated = (_, __) =>
+                    {
+                        _form.HandleCreated -= onCreated;
+                        try { _form.BeginInvoke(new Action(Fire)); } catch { }
+                    };
+                    _form.HandleCreated += onCreated;
+                }
+            }
+            catch { }
+        }
+
         public void Dispose()
         {
+            try { _mon.OnInitialized -= OnMonitorInitialized; } catch { }
             _timer.Stop();
             _timer.Dispose();
             _mon.Dispose();

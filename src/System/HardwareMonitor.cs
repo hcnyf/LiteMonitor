@@ -17,7 +17,12 @@ namespace LiteMonitor.src.SystemServices
         #region Singleton & Events
         public static HardwareMonitor? Instance { get; private set; }
         public event Action? OnValuesUpdated;
+        /// <summary>首屏硬件类别已完成 Open + 预热时触发（用于立即刷新一次 UI）。</summary>
+        public event Action? OnInitialized;
+        public bool IsInitialHardwareReady => _initialHardwareReady;
         #endregion
+
+        private volatile bool _initialHardwareReady = false;
 
         #region Private Fields
         private readonly Settings _cfg;
@@ -371,6 +376,8 @@ namespace LiteMonitor.src.SystemServices
                     }
 
                     _isOpening = false;
+                    _initialHardwareReady = true;
+                    try { OnInitialized?.Invoke(); } catch { }
 
                     // [Optimization] 首屏用到的硬件类别已就绪 → 其余类别放到后台异步补扫
                     StartDeferredHardwareLoad();
