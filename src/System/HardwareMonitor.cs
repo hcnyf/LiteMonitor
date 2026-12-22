@@ -366,8 +366,10 @@ namespace LiteMonitor.src.SystemServices
                         // LHM 打开双 Nvidia 显卡时可能很慢。启动阶段 Get() 已改走性能计数器兜底，
                         // 这里继续加锁只会让设置页等硬件树稳定，不会拖住 CPU/MEM/DISK 首屏数据。
                         _computer.Open();
-                        WarmUpMotherboardSensors();
-                        WarmUpBatterySensors();
+
+                        // [Optimization] 对首屏已打开的硬件先做一次 Update 预热，
+                        // 这样首屏第一帧就能拿到数值，而不用再等一个刷新周期。
+                        WarmUpOpenedHardware();
 
                         // 仅在启用 GPU 监控或网页服务时预热显卡，确保延迟出现的传感器能进入映射。
                         _sensorMap.Rebuild(_computer, _cfg);
@@ -484,6 +486,23 @@ namespace LiteMonitor.src.SystemServices
             if (_cfg.IsAnyEnabled("CPU.Pump")) return true;
             if (_cfg.IsAnyEnabled("CASE.Fan")) return true;
             return false;
+        }
+
+        /// <summary>
+        /// [Optimization] 对各已打开的硬件做一次预热 Update（含子硬件），
+        /// 让首屏第一帧即可拿到传感器数值。
+        /// </summary>
+        private void WarmUpOpenedHardware()
+        {
+            foreach (var hw in _computer.Hardware)
+            {
+                try
+                {
+                    if (hw.SubHardware.Count > 0) UpdateWithSubHardware(hw);
+                    else hw.Update();
+                }
+                catch { }
+            }
         }
 
         private void WarmUpMotherboardSensors()
