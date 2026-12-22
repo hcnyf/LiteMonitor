@@ -64,27 +64,33 @@ namespace LiteMonitor.src.SystemServices
             Instance = this;
 
             // 1. 初始化 Computer
+            // [Optimization] 首轮只打开当前"显示项"真正用到的硬件类别，其余类别等首屏数据出来后再后台补扫。
+            bool needGpu = cfg.IsAnyEnabled("GPU");
+            bool needMem = cfg.IsAnyEnabled("MEM");
+            bool needNet = cfg.IsAnyEnabled("NET") || cfg.IsAnyEnabled("DATA");
+            bool needStorage = cfg.IsAnyEnabled("DISK");
+            bool needBattery = cfg.IsAnyEnabled("BAT");
+            bool needMobo = cfg.IsAnyEnabled("MOBO") || cfg.IsAnyEnabled("CPU.Fan") || cfg.IsAnyEnabled("CPU.Pump") || cfg.IsAnyEnabled("CASE.Fan");
+            bool needController = ShouldEnableController();
+
             _computer = new Computer()
             {
-                // ★★★ 修正：强制开启 CPU ★★★
                 // 必须始终为 true。如果依赖 IsAnyEnabled("")，当用户未开启任何 CPU 监控项时，
-                // LHM 将不会初始化 CPU 节点。后续即使通过热切换开启了风扇监控，
-                // 由于 RefreshHardwareConfig 仅切换 IsControllerEnabled 而不更新 IsCpuEnabled，
-                // 依然无法读取到依赖 CPU 节点的传感器数据。
+                // LHM 将不会初始化 CPU 节点，后续 Intel 核显等也依赖 CPU 节点。
                 IsCpuEnabled = true, 
                 
-                IsGpuEnabled = true,
-                IsMemoryEnabled = true,
-                IsNetworkEnabled = true,
-                IsStorageEnabled = true,
-                IsMotherboardEnabled = true,
+                IsGpuEnabled = needGpu,
+                IsMemoryEnabled = needMem,
+                IsNetworkEnabled = needNet,
+                IsStorageEnabled = needStorage,
+                IsMotherboardEnabled = needMobo,
                 
                 // ★★★ 优化 T0：动态开启控制器扫描 ★★★
                 // 默认关闭以避免 USB 冲突，仅当需要风扇/水泵时开启
-                IsControllerEnabled = ShouldEnableController(), 
+                IsControllerEnabled = needController, 
 
                 // 开启电池监控
-                IsBatteryEnabled = true,
+                IsBatteryEnabled = needBattery,
 
                 // 顺便确保 PSU 也关闭（通常不需要监控电源模块，除非是高端 Corsair 电源）
                 IsPsuEnabled = false
@@ -372,6 +378,9 @@ namespace LiteMonitor.src.SystemServices
 
                     _isOpening = false;
 
+                    // [Optimization] 首屏用到的硬件类别已就绪 → 其余类别放到后台异步补扫
+                    StartDeferredHardwareLoad();
+
                     // 首轮缓存就绪后再做历史记录禁用和内存整理，避免延后第一屏数据。
                     _ = Task.Run(async () =>
                     {
@@ -396,6 +405,74 @@ namespace LiteMonitor.src.SystemServices
                     _isOpening = false;
                 }
             });
+        }
+
+        // [Optimization] 首屏就绪后后台补扫其余硬件类别
+        private volatile bool _deferredHardwareLoadStarted = false;
+
+        private void StartDeferredHardwareLoad()
+        {
+            if (_deferredHardwareLoadStarted) return;
+            _deferredHardwareLoadStarted = true;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    // 让首屏先渲染/稳定一下
+                    await Task.Delay(250).ConfigureAwait(false);
+
+                    if (!_computer.IsMemoryEnabled)
+                        EnableDeferredCategory("Memory", () => _computer.IsMemoryEnabled = true);
+
+                    if (!_computer.IsNetworkEnabled)
+                        EnableDeferredCategory("Network", () => _computer.IsNetworkEnabled = true);
+
+                    if (!_computer.IsBatteryEnabled)
+                        EnableDeferredCategory("Battery", () =>
+                        {
+                            _computer.IsBatteryEnabled = true;
+                            WarmUpBatterySensors();
+                        });
+
+                    if (!_computer.IsMotherboardEnabled)
+                        EnableDeferredCategory("Motherboard", () =>
+                        {
+                            _computer.IsMotherboardEnabled = true;
+                            WarmUpMotherboardSensors();
+                        });
+
+                    if (!_computer.IsStorageEnabled)
+                        EnableDeferredCategory("Storage", () => _computer.IsStorageEnabled = true);
+
+                    if (!_computer.IsGpuEnabled)
+                        EnableDeferredCategory("GPU", () => _computer.IsGpuEnabled = true);
+                }
+                catch { }
+            });
+        }
+
+        private void EnableDeferredCategory(string name, Action enableAction)
+        {
+            try
+            {
+                enableAction();
+
+                // 新加入的传感器也要禁用历史记录，避免它们保留 24h 数据导致内存增长
+                DisableSensorHistory();
+
+                lock (_lock)
+                {
+                    _sensorMap.Rebuild(_computer, _cfg);
+                    _valueProvider.PreCacheAllSensors(_sensorMap);
+                }
+
+                System.Diagnostics.Debug.WriteLine($"[HardwareMonitor] Deferred hardware loaded: {name}");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[HardwareMonitor] Deferred hardware '{name}' failed: {ex.Message}");
+            }
         }
 
         // ★★★ [新增] 动态判断是否需要开启控制器 ★★★
