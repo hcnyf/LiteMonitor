@@ -17,12 +17,10 @@ namespace LiteMonitor.src.UI.Helpers
     public static class MenuMonitorHelper
     {
         /// <summary>
-        /// 构建「网卡选择」二级菜单：自动模式 / 全部网卡（聚合）/ 各块具体网卡。
+        /// 向指定菜单项填充「网卡选择」项：自动模式 / 全部网卡（聚合）/ 各块具体网卡。
         /// </summary>
-        private static ToolStripMenuItem BuildNetworkSourceMenu(Settings cfg, UIController? ui, MainForm form)
+        private static void AddNetworkSourceItems(ToolStripMenuItem container, Settings cfg, UIController? ui, MainForm form)
         {
-            var netRoot = new ToolStripMenuItem(LanguageManager.T("Menu.NetworkSource"));
-
             void Apply(string value)
             {
                 cfg.PreferredNetwork = value;
@@ -36,16 +34,16 @@ namespace LiteMonitor.src.UI.Helpers
                 Checked = string.IsNullOrEmpty(cfg.PreferredNetwork)
             };
             autoItem.Click += (_, __) => Apply("");
-            netRoot.DropDownItems.Add(autoItem);
+            container.DropDownItems.Add(autoItem);
 
             var allItem = new ToolStripMenuItem(LanguageManager.T("Menu.AllNetworks"))
             {
                 Checked = cfg.PreferredNetwork == NetworkManager.AllNetworksMarker
             };
             allItem.Click += (_, __) => Apply(NetworkManager.AllNetworksMarker);
-            netRoot.DropDownItems.Add(allItem);
+            container.DropDownItems.Add(allItem);
 
-            netRoot.DropDownItems.Add(new ToolStripSeparator());
+            container.DropDownItems.Add(new ToolStripSeparator());
 
             // [Fix] 不要在这里访问 HardwareMonitor.SyncLock：启动时硬件扫描(Open)会持锁 4-5 秒，
             // 菜单是在 MainForm 构造期间构建的，加锁会把窗口显示一起卡住。
@@ -60,9 +58,15 @@ namespace LiteMonitor.src.UI.Helpers
                     Checked = string.Equals(cfg.PreferredNetwork, nicName, StringComparison.OrdinalIgnoreCase)
                 };
                 item.Click += (_, __) => Apply(nicName);
-                netRoot.DropDownItems.Add(item);
+                container.DropDownItems.Add(item);
             }
+        }
 
+        /// <summary>构建「首选网卡」子菜单（用于任务栏平铺模式等需要独立入口的场景）。</summary>
+        private static ToolStripMenuItem BuildNetworkSourceMenu(Settings cfg, UIController? ui, MainForm form)
+        {
+            var netRoot = new ToolStripMenuItem(LanguageManager.T("Menu.NetworkSource"));
+            AddNetworkSourceItems(netRoot, cfg, ui, form);
             return netRoot;
         }
 
@@ -321,14 +325,10 @@ namespace LiteMonitor.src.UI.Helpers
                     }
                     else if (g.Key == "NET")
                     {
-                        // [需求] 网络组：与电池组相同的二级菜单，并附带「网卡选择」子菜单
-                        var netRoot = new ToolStripMenuItem(gName);
-                        foreach (var itemConfig in g)
-                        {
-                            netRoot.DropDownItems.Add(CreateItemMenu(itemConfig));
-                        }
-                        netRoot.DropDownItems.Add(new ToolStripSeparator());
-                        netRoot.DropDownItems.Add(BuildNetworkSourceMenu(cfg, ui, form));
+                        // [需求] 直接用「首选网卡」标题，并直接把网卡选择项列在该菜单下
+                        // （不再显示「上传/下载」监控项，也不再套一层「首选网卡」子菜单）
+                        var netRoot = new ToolStripMenuItem(LanguageManager.T("Menu.NetworkSource"));
+                        AddNetworkSourceItems(netRoot, cfg, ui, form);
                         monitorRoot.DropDownItems.Add(netRoot);
                     }
                     else if (toggleGroups.Contains(g.Key))
