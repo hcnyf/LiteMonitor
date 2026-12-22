@@ -40,7 +40,7 @@
             <CopyToPublishDirectory>Always</CopyToPublishDirectory>
         </Content>
     </ItemGroup>
-	<ItemGroup>
+	<ItemGroup Condition="Exists('使用说明(必读).txt')">
     <Content Include="使用说明(必读).txt">
 			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
 		</Content>
