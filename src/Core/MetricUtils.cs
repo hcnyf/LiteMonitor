@@ -285,7 +285,26 @@ namespace LiteMonitor.src.Core
                 // We don't need to append "/s" here anymore.
                 return calculatedUnit;
             }
-            return userFormat.Contains("{u}") ? userFormat.Replace("{u}", calculatedUnit) : userFormat;
+
+            // [Fix] DataSpeed 在任务栏/横条下 calculatedUnit 形如 "MB/s"。
+            // 若用户格式里自己写了 "/..."（例如 "{u}/s"），{u} 只应替换为基础单位 "MB"，
+            // 否则会把 "/s" 拼出两次（如 "MB/s/s"）。
+            string token = calculatedUnit;
+            if (GetType(key) == MetricType.DataSpeed &&
+                token.EndsWith("/s", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = userFormat.IndexOf("{u}", StringComparison.Ordinal);
+                if (idx >= 0)
+                {
+                    string after = userFormat.Substring(idx + 3).TrimStart();
+                    if (after.StartsWith("/", StringComparison.Ordinal))
+                    {
+                        token = token.Substring(0, token.Length - 2);
+                    }
+                }
+            }
+
+            return userFormat.Contains("{u}") ? userFormat.Replace("{u}", token) : userFormat;
         }
         // [Refactor] 统一数据大小格式化逻辑
         
