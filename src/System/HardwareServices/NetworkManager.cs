@@ -59,8 +59,9 @@ namespace LiteMonitor.src.SystemServices
         public static bool IsAllNetworksPreferred(Settings cfg) => cfg.PreferredNetwork == AllNetworksMarker;
 
         /// <summary>
-        /// 供右键菜单等处枚举可选网卡名称（不访问 LHM/硬件锁，避免启动时被硬件扫描阻塞）。
-        /// 名称与 LHM 的 Network 硬件名一致（均为 NetworkInterface.Name）。
+        /// 供右键菜单枚举网卡名称（不访问 LHM/硬件锁，避免启动时被硬件扫描阻塞）。
+        /// 名称与 LHM 的 Network 硬件名一致（NetworkInterface.Name），且与设置页列表一致：
+        /// 不按连接状态过滤，包含未连接的虚拟网卡（如「本地连接* 1/2」）。
         /// </summary>
         public static List<string> ListSelectableNetworkNames()
         {
@@ -71,7 +72,6 @@ namespace LiteMonitor.src.SystemServices
                 {
                     if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
                         nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
                     if (!names.Contains(nic.Name)) names.Add(nic.Name);
                 }
             }
