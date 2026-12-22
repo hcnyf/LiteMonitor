@@ -5,6 +5,7 @@ using System.Linq;
 using System.Windows.Forms;
 using LiteMonitor.src.Core;
 using LiteMonitor.src.Core.Actions;
+using LiteMonitor.src.SystemServices;
 using LiteMonitor.src.UI.Helpers;
 
 namespace LiteMonitor.src.UI.Helpers
@@ -15,6 +16,65 @@ namespace LiteMonitor.src.UI.Helpers
     /// </summary>
     public static class MenuMonitorHelper
     {
+        /// <summary>
+        /// 构建「网卡选择」二级菜单：自动模式 / 全部网卡（聚合）/ 各块具体网卡。
+        /// </summary>
+        private static ToolStripMenuItem BuildNetworkSourceMenu(Settings cfg, UIController? ui, MainForm form)
+        {
+            var netRoot = new ToolStripMenuItem(LanguageManager.T("Menu.NetworkSource"));
+
+            void Apply(string value)
+            {
+                cfg.PreferredNetwork = value;
+                cfg.Save();
+                // 数据源变更后刷新监控项布局并重建菜单以更新勾选
+                AppActions.ApplyMonitorLayout(ui, form);
+            }
+
+            var autoItem = new ToolStripMenuItem(LanguageManager.T("Menu.Auto"))
+            {
+                Checked = string.IsNullOrEmpty(cfg.PreferredNetwork)
+            };
+            autoItem.Click += (_, __) => Apply("");
+            netRoot.DropDownItems.Add(autoItem);
+
+            var allItem = new ToolStripMenuItem(LanguageManager.T("Menu.AllNetworks"))
+            {
+                Checked = cfg.PreferredNetwork == NetworkManager.AllNetworksMarker
+            };
+            allItem.Click += (_, __) => Apply(NetworkManager.AllNetworksMarker);
+            netRoot.DropDownItems.Add(allItem);
+
+            netRoot.DropDownItems.Add(new ToolStripSeparator());
+
+            List<string> netNames = new List<string>();
+            try
+            {
+                var mon = HardwareMonitor.Instance;
+                if (mon != null)
+                {
+                    lock (mon.SyncLock)
+                    {
+                        netNames = HardwareScanner.ListAllNetworks(mon.ComputerInstance);
+                    }
+                }
+            }
+            catch { }
+
+            foreach (var name in netNames)
+            {
+                string nicName = name;
+                var item = new ToolStripMenuItem(nicName)
+                {
+                    Checked = string.Equals(cfg.PreferredNetwork, nicName, StringComparison.OrdinalIgnoreCase)
+                };
+                item.Click += (_, __) => Apply(nicName);
+                netRoot.DropDownItems.Add(item);
+            }
+
+            return netRoot;
+        }
+
         public static ToolStripMenuItem Build(MainForm form, Settings cfg, UIController? ui, bool isTaskbarMode)
         {
             var monitorRoot = new ToolStripMenuItem(LanguageManager.T("Menu.MonitorItemDisplay"));
@@ -187,6 +247,10 @@ namespace LiteMonitor.src.UI.Helpers
 
                     monitorRoot.DropDownItems.Add(itemMenu);
                 }
+
+                // [需求] 任务栏模式监控项为平铺列表，这里补充「网卡选择」二级菜单
+                monitorRoot.DropDownItems.Add(new ToolStripSeparator());
+                monitorRoot.DropDownItems.Add(BuildNetworkSourceMenu(cfg, ui, form));
             }
             else
             {
@@ -231,9 +295,24 @@ namespace LiteMonitor.src.UI.Helpers
                 }
 
                 // 定义需要纯开关模式的组 (点击组名即全开/全关，无子项)
-                var toggleGroups = new HashSet<string> { "DISK", "NET", "DATA" };
+                // [需求] NET 组改为二级菜单（含监控项 + 网卡选择），不再走纯开关
+                var toggleGroups = new HashSet<string> { "DISK", "DATA" };
 
-                foreach (var g in groups)
+                // [需求] 把「网络」分类移动到「主机」分类之前
+                var orderedGroups = groups.ToList();
+                var netGroup = orderedGroups.FirstOrDefault(x => x.Key == "NET");
+                if (netGroup != null)
+                {
+                    int hostIndex = orderedGroups.FindIndex(x => x.Key == "HOST");
+                    if (hostIndex >= 0)
+                    {
+                        orderedGroups.Remove(netGroup);
+                        hostIndex = orderedGroups.FindIndex(x => x.Key == "HOST");
+                        orderedGroups.Insert(hostIndex, netGroup);
+                    }
+                }
+
+                foreach (var g in orderedGroups)
                 {
                     // 分组标题
                     string gName = LanguageManager.T(UIUtils.Intern("Groups." + g.Key));
@@ -248,6 +327,18 @@ namespace LiteMonitor.src.UI.Helpers
                             batRoot.DropDownItems.Add(CreateItemMenu(itemConfig));
                         }
                         monitorRoot.DropDownItems.Add(batRoot);
+                    }
+                    else if (g.Key == "NET")
+                    {
+                        // [需求] 网络组：与电池组相同的二级菜单，并附带「网卡选择」子菜单
+                        var netRoot = new ToolStripMenuItem(gName);
+                        foreach (var itemConfig in g)
+                        {
+                            netRoot.DropDownItems.Add(CreateItemMenu(itemConfig));
+                        }
+                        netRoot.DropDownItems.Add(new ToolStripSeparator());
+                        netRoot.DropDownItems.Add(BuildNetworkSourceMenu(cfg, ui, form));
+                        monitorRoot.DropDownItems.Add(netRoot);
                     }
                     else if (toggleGroups.Contains(g.Key))
                     {
