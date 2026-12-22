@@ -47,19 +47,10 @@ namespace LiteMonitor.src.UI.Helpers
 
             netRoot.DropDownItems.Add(new ToolStripSeparator());
 
-            List<string> netNames = new List<string>();
-            try
-            {
-                var mon = HardwareMonitor.Instance;
-                if (mon != null)
-                {
-                    lock (mon.SyncLock)
-                    {
-                        netNames = HardwareScanner.ListAllNetworks(mon.ComputerInstance);
-                    }
-                }
-            }
-            catch { }
+            // [Fix] 不要在这里访问 HardwareMonitor.SyncLock：启动时硬件扫描(Open)会持锁 4-5 秒，
+            // 菜单是在 MainForm 构造期间构建的，加锁会把窗口显示一起卡住。
+            // 直接枚举系统网卡（名称与 LHM 硬件名一致：NetworkInterface.Name），速度极快。
+            List<string> netNames = NetworkManager.ListSelectableNetworkNames();
 
             foreach (var name in netNames)
             {
