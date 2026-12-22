@@ -50,6 +50,7 @@ namespace LiteMonitor.src.UI.SettingsPage
             try 
             {
                 string strAuto = LanguageManager.T("Menu.Auto");
+                string strAllNetworks = LanguageManager.T("Menu.AllNetworks");
 
                 // 1. 并行等待所有数据返回 (使用 HardwareScanner)
                 var taskDisks = Task.Run(() => HardwareScanner.ListAllDisks(HardwareMonitor.Instance.ComputerInstance));
@@ -65,6 +66,19 @@ namespace LiteMonitor.src.UI.SettingsPage
                 
             
                 // 定义一个同步填充的 Action，避免重复代码
+                void FillNetSync(LiteComboBox combo, List<string> data, string currentVal)
+                {
+                    if (combo == null || combo.Inner.Items.Count > 2) return;
+
+                    combo.Inner.BeginUpdate();
+                    combo.Inner.Items.Clear();
+                    combo.AddItem(strAuto, "");
+                    combo.AddItem(strAllNetworks, NetworkManager.AllNetworksMarker);
+                    foreach (var item in data) combo.AddItem(item, item);
+                    combo.SelectValue(currentVal ?? "");
+                    combo.Inner.EndUpdate();
+                }
+
                 void FillSync(LiteComboBox combo, List<string> data, string currentVal)
                 {
                     if (combo == null || combo.Inner.Items.Count > 2) return;
@@ -113,7 +127,7 @@ namespace LiteMonitor.src.UI.SettingsPage
 
                 // 3. 瞬间填入所有数据 (因为布局被挂起，用户看不见中间过程)
                 FillSync(_cbDisk, taskDisks.Result, Config.PreferredDisk);
-                FillSync(_cbNet, taskNets.Result, Config.PreferredNetwork);
+                FillNetSync(_cbNet, taskNets.Result, Config.PreferredNetwork);
                 FillGpuSync(_cbGpu, taskGpus.Result, Config.PreferredGpu);
                 FillSync(_cbMobo, taskMobo.Result, Config.PreferredMoboTemp);
                 
@@ -138,6 +152,7 @@ namespace LiteMonitor.src.UI.SettingsPage
         {
             var group = new LiteSettingsGroup(LanguageManager.T("Menu.HardwareSettings"));
             string strAuto = LanguageManager.T("Menu.Auto");
+            string strAllNetworks = LanguageManager.T("Menu.AllNetworks");
             
             group.AddToggle(this, "Menu.UseWinPerCounters", () => Config?.UseWinPerCounters ?? false, v => { if(Config!=null) Config.UseWinPerCounters = v; });
             
@@ -166,9 +181,14 @@ namespace LiteMonitor.src.UI.SettingsPage
                 () => Config?.PreferredDisk ?? strAuto, 
                 v => { if(Config!=null) Config.PreferredDisk = (v == strAuto ? "" : v); });
 
-            _cbNet = (LiteComboBox)group.AddCombo(this, "Menu.NetworkSource", new List<string> { strAuto },
-                () => Config?.PreferredNetwork ?? strAuto,
-                v => { if (Config != null) Config.PreferredNetwork = (v == strAuto ? "" : v); });
+            _cbNet = (LiteComboBox)group.AddComboPair(this, LanguageManager.T("Menu.NetworkSource"),
+                new[]
+                {
+                    new { Label = strAuto, Value = "" },
+                    new { Label = strAllNetworks, Value = NetworkManager.AllNetworksMarker }
+                },
+                () => Config?.PreferredNetwork ?? "",
+                v => { if (Config != null) Config.PreferredNetwork = v ?? ""; });
 
             _cbGpu = (LiteComboBox)group.AddComboPair(this, LanguageManager.T("Menu.GpuSource"),
                 new[] { new { Label = strAuto, Value = "" } },

@@ -206,6 +206,14 @@ namespace LiteMonitor.src.SystemServices
                     bool needDiskBgScan = (_secondsCounter % 10 == 0);
                     bool repairGpuMapAfterLoop = false;
 
+                    // [新增] 「全部网卡」聚合模式：本轮统一更新所有网络硬件并汇总累计（SMB 只扣一次）
+                    bool aggregateNetwork = requirements.NeedNet && NetworkManager.IsAllNetworksPreferred(_cfg);
+                    if (aggregateNetwork)
+                    {
+                        var netHws = _computer.Hardware.Where(h => h.HardwareType == HardwareType.Network).ToList();
+                        _networkManager.ProcessUpdateAll(netHws, _cfg, timeDelta, isSlowScanTick);
+                    }
+
                     foreach (var hw in _computer.Hardware)
                     {
                         if (hw.HardwareType == HardwareType.Cpu && requirements.NeedCpu) { hw.Update(); continue; }
@@ -234,7 +242,9 @@ namespace LiteMonitor.src.SystemServices
                         if (hw.HardwareType == HardwareType.Network && requirements.NeedNet)
                         {
                             // ★★★ 修复：使用正确的 timeDelta，而不是 requirements.TimeDelta (它是0) ★★★
-                            _networkManager.ProcessUpdate(hw, _cfg, timeDelta, isSlowScanTick);
+                            // [新增] 「全部网卡」聚合模式已在上方统一处理，这里只处理单卡模式
+                            if (!aggregateNetwork)
+                                _networkManager.ProcessUpdate(hw, _cfg, timeDelta, isSlowScanTick);
                             continue;
                         }
                         if (hw.HardwareType == HardwareType.Storage && requirements.NeedDisk)

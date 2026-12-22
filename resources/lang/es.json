@@ -224,6 +224,7 @@
     "NetworkSource": "Red",
     "GpuSource": "GPU",
     "Auto": "Auto",
+    "AllNetworks": "Todas las redes",
     "UseWinPerCounters": "Contadores Sistema",
     "UseWinPerCountersTip": "⚠️Desactiva si no es exacto. CPU/GPU/RAM/DISCO leídos desde sensores.",
     "Refresh": "Tasa",

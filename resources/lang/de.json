@@ -224,6 +224,7 @@
     "NetworkSource": "Netz",
     "GpuSource": "GPU",
     "Auto": "Auto",
+    "AllNetworks": "Alle Netzwerke",
     "UseWinPerCounters": "Sys Zähler",
     "UseWinPerCountersTip": "⚠️Deaktivieren bei Ungenauigkeit. CPU/GPU/RAM/DISK von Sensoren gelesen.",
     "Refresh": "Rate",

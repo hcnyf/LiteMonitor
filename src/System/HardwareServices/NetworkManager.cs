@@ -53,6 +53,11 @@ namespace LiteMonitor.src.SystemServices
         // ★★★ 依赖注入：性能计数器 (用于获取 SMB 流量) ★★★
         private readonly PerformanceCounterManager _perfManager;
 
+        /// <summary>「全部网卡」聚合选项（保存在 Settings.PreferredNetwork 中的哨兵值）。</summary>
+        public const string AllNetworksMarker = "__ALL__";
+
+        public static bool IsAllNetworksPreferred(Settings cfg) => cfg.PreferredNetwork == AllNetworksMarker;
+
         public NetworkManager(PerformanceCounterManager perfManager = null)
         {
             // 允许为空 (为了兼容性)，如果为空则内部功能自动禁用
@@ -260,6 +265,14 @@ namespace LiteMonitor.src.SystemServices
         // ===========================================================
         public float? GetBestValue(string key, Computer computer, Settings cfg, Dictionary<string, float> lastValidMap, object syncLock)
         {
+            // [新增] 「全部网卡」聚合模式：所有可用网卡的吞吐相加
+            if (IsAllNetworksPreferred(cfg))
+            {
+                float? agg = GetAggregateValue(key, computer, lastValidMap, syncLock);
+                if (agg.HasValue) return agg.Value;
+                // 没有任何可用网卡时，继续走下面的单卡 / 兜底逻辑
+            }
+
             // 2. 自动选优 (带缓存) - 原 GetBestNetworkValue
             // A. 尝试运行时缓存
             if (_cachedNetHw != null)
@@ -391,10 +404,97 @@ namespace LiteMonitor.src.SystemServices
             return null;
         }
 
+        /// <summary>
+        /// 「全部网卡」聚合模式：把所有「可用」网卡（真实且已连接）的吞吐相加。
+        /// 没有任何可用网卡时返回 null，由调用方回退到单卡/兜底逻辑。
+        /// </summary>
+        private float? GetAggregateValue(string key, Computer computer, Dictionary<string, float> lastValidMap, object syncLock)
+        {
+            double sum = 0;
+            int count = 0;
+
+            foreach (var hw in computer.Hardware.Where(h => h.HardwareType == HardwareType.Network))
+            {
+                if (IsUnusableNetworkHardware(hw)) continue;
+
+                float? val = ReadThroughputValue(hw, key);
+                if (val.HasValue && !float.IsNaN(val.Value))
+                {
+                    sum += val.Value;
+                    count++;
+                }
+            }
+
+            if (count == 0) return null;
+
+            float total = (float)sum;
+            lock (syncLock) lastValidMap[key] = total;
+            return total;
+        }
+
+        private static float? ReadThroughputValue(IHardware hw, string key)
+        {
+            foreach (var s in hw.Sensors)
+            {
+                if (s.SensorType != SensorType.Throughput) continue;
+                if (key == "NET.Up" && _upKW.Any(k => SensorMap.Has(s.Name, k))) return s.Value;
+                if (key == "NET.Down" && _downKW.Any(k => SensorMap.Has(s.Name, k))) return s.Value;
+            }
+            return null;
+        }
+
         // ===========================================================
         // 流量累积与匹配 (原 HardwareMonitor.cs 核心逻辑)
         // ===========================================================
         private void AccumulateTraffic(IHardware hw, Settings cfg, double seconds)
+        {
+            var (up, down) = ComputeTrafficDelta(hw, cfg, seconds);
+            CommitTraffic(up, down, cfg, seconds);
+        }
+
+        /// <summary>
+        /// 聚合模式（「全部网卡」）：逐块更新所有可用网卡并汇总，SMB 只扣一次、统一入库。
+        /// </summary>
+        public void ProcessUpdateAll(IReadOnlyList<IHardware> netHws, Settings cfg, double timeDelta, bool isSlowScanTick)
+        {
+            ApplyPendingAdapterReset();
+
+            long totalUp = 0;
+            long totalDown = 0;
+            bool anyUsable = false;
+
+            foreach (var hw in netHws)
+            {
+                if (!IsUnusableNetworkHardware(hw))
+                {
+                    anyUsable = true;
+                    hw.Update();
+                    var (up, down) = ComputeTrafficDelta(hw, cfg, timeDelta);
+                    totalUp += up;
+                    totalDown += down;
+                }
+                else if (isSlowScanTick)
+                {
+                    hw.Update();
+                }
+            }
+
+            if (anyUsable)
+            {
+                CommitTraffic(totalUp, totalDown, cfg, timeDelta);
+            }
+            else
+            {
+                // 没有任何常规可用网卡 → 退回逐块单卡逻辑（保留特殊网卡兜底行为）
+                foreach (var hw in netHws)
+                {
+                    ProcessUpdate(hw, cfg, timeDelta, isSlowScanTick);
+                }
+            }
+        }
+
+        /// <summary>计算单块网卡本拍的上/下行字节增量（不含 SMB 扣除与入库）。</summary>
+        private (long Up, long Down) ComputeTrafficDelta(IHardware hw, Settings cfg, double seconds)
         {
             // 1. 获取或创建当前硬件的独立状态
             if (!_netStates.TryGetValue(hw, out var state))
@@ -469,6 +569,12 @@ namespace LiteMonitor.src.SystemServices
                 finalDown = lhmDownDelta;
             }
 
+            return (finalUp, finalDown);
+        }
+
+        /// <summary>对单拍增量做 SMB 扣除、安全阀与入库（聚合模式下只调用一次，避免重复扣 SMB）。</summary>
+        private void CommitTraffic(long finalUp, long finalDown, Settings cfg, double seconds)
+        {
             // ★★★ [新增] 忽略内网流量 (SMB) ★★★
             // 如果用户开启了此选项，且计数器已就绪，则从总流量中扣除 SMB 流量
             if (cfg.IgnoreSmbTraffic)

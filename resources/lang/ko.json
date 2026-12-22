@@ -224,6 +224,7 @@
     "NetworkSource": "네트워크",
     "GpuSource": "GPU",
     "Auto": "자동",
+    "AllNetworks": "모든 네트워크",
     "UseWinPerCounters": "시스템 카운터 우선",
     "UseWinPerCountersTip": "⚠️부정확시 끄세요. CPU/GPU/RAM/디스크는 센서에서 직접 읽습니다.",
     "Refresh": "갱신 주기",
