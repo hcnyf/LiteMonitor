@@ -50,6 +50,10 @@ namespace LiteMonitor.src.SystemServices
         private readonly object _nicCacheLock = new();
         private DateTime _nicCacheTime = DateTime.MinValue;
 
+        // 启动阶段（LHM 尚未 Open 完成时）的轻量网速兜底：直接读原生网卡累计字节数并算差值
+        private readonly Dictionary<string, (long Up, long Down, DateTime Time)> _startupNetStats = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _startupNetLock = new();
+
         // ★★★ 依赖注入：性能计数器 (用于获取 SMB 流量) ★★★
         private readonly PerformanceCounterManager _perfManager;
 
@@ -77,6 +81,132 @@ namespace LiteMonitor.src.SystemServices
             }
             catch { }
             return names;
+        }
+
+        /// <summary>
+        /// 启动阶段（硬件监控尚未就绪时）用原生网卡计数估算 NET.Up / NET.Down（字节/秒）。
+        /// 只读展示，不写入流量历史，也不影响 NetworkManager 正常状态的采样基线。
+        /// 首次调用建立基线返回 null，后续调用按时间差返回速率。
+        /// </summary>
+        public float? GetStartupValue(string key, Settings cfg)
+        {
+            if (key != "NET.Up" && key != "NET.Down") return null;
+
+            lock (_startupNetLock)
+            {
+                try
+                {
+                    var nics = NetworkInterface.GetAllNetworkInterfaces();
+                    string pref = cfg.PreferredNetwork ?? "";
+                    bool all = IsAllNetworksPreferred(cfg);
+                    bool auto = string.IsNullOrWhiteSpace(pref) ||
+                                pref.Equals("自动", StringComparison.OrdinalIgnoreCase) ||
+                                pref.Equals("自动模式", StringComparison.OrdinalIgnoreCase) ||
+                                pref.Equals("Auto", StringComparison.OrdinalIgnoreCase);
+
+                    var candidates = new List<NetworkInterface>();
+                    if (all || auto)
+                    {
+                        foreach (var nic in nics)
+                        {
+                            if (IsUsableStartupNic(nic)) candidates.Add(nic);
+                        }
+                        if (candidates.Count == 0)
+                        {
+                            // 没有判定为可用的网卡时退回任意已连接的物理/非虚拟通道
+                            foreach (var nic in nics)
+                            {
+                                if (IsUsableStartupNic(nic, allowVirtual: true)) candidates.Add(nic);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (var nic in nics)
+                        {
+                            if (string.Equals(nic.Name, pref, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(nic.Description, pref, StringComparison.OrdinalIgnoreCase))
+                            {
+                                candidates.Add(nic);
+                                break;
+                            }
+                        }
+                    }
+
+                    if (candidates.Count == 0) return null;
+
+                    DateTime now = DateTime.UtcNow;
+                    double sumUp = 0, sumDown = 0;
+                    double bestUp = 0, bestDown = 0, bestScore = -1;
+                    bool anyRate = false;
+
+                    foreach (var nic in candidates)
+                    {
+                        long currUp, currDown;
+                        try
+                        {
+                            var stats = nic.GetIPStatistics();
+                            currUp = stats.BytesSent;
+                            currDown = stats.BytesReceived;
+                        }
+                        catch { continue; }
+
+                        string id = nic.Id ?? nic.Name;
+                        double upRate = 0, downRate = 0;
+                        if (_startupNetStats.TryGetValue(id, out var prev))
+                        {
+                            double dt = (now - prev.Time).TotalSeconds;
+                            if (dt > 0.0005)
+                            {
+                                long dUp = currUp >= prev.Up ? currUp - prev.Up : 0;
+                                long dDown = currDown >= prev.Down ? currDown - prev.Down : 0;
+                                upRate = dUp / dt;
+                                downRate = dDown / dt;
+                                anyRate = true;
+                            }
+                        }
+                        _startupNetStats[id] = (currUp, currDown, now);
+
+                        sumUp += upRate;
+                        sumDown += downRate;
+
+                        double score = upRate + downRate;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestUp = upRate;
+                            bestDown = downRate;
+                        }
+                    }
+
+                    if (!anyRate) return null;
+
+                    if (all)
+                        return key == "NET.Up" ? (float)sumUp : (float)sumDown;
+                    return key == "NET.Up" ? (float)bestUp : (float)bestDown;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        private bool IsUsableStartupNic(NetworkInterface nic, bool allowVirtual = false)
+        {
+            try
+            {
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return false;
+                if (nic.OperationalStatus != OperationalStatus.Up) return false;
+                if (allowVirtual) return true;
+
+                // PPPoE 拨号（WAN Miniport PPPOE 等）是真实上网通道，不能被虚拟网卡关键字误杀
+                bool isPpp = nic.NetworkInterfaceType == NetworkInterfaceType.Ppp;
+                if (!isPpp && (IsVirtualNetwork(nic.Description ?? "") || IsVirtualNetwork(nic.Name ?? ""))) return false;
+                return true;
+            }
+            catch { return false; }
         }
 
         public NetworkManager(PerformanceCounterManager perfManager = null)

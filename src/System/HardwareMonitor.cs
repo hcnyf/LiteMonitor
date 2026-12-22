@@ -427,9 +427,6 @@ namespace LiteMonitor.src.SystemServices
                     if (!_computer.IsCpuEnabled)
                         EnableDeferredCategory("CPU", () => _computer.IsCpuEnabled = true);
 
-                    if (!_computer.IsMemoryEnabled)
-                        EnableDeferredCategory("Memory", () => _computer.IsMemoryEnabled = true);
-
                     if (!_computer.IsNetworkEnabled)
                         EnableDeferredCategory("Network", () => _computer.IsNetworkEnabled = true);
 
@@ -452,6 +449,10 @@ namespace LiteMonitor.src.SystemServices
 
                     if (!_computer.IsGpuEnabled)
                         EnableDeferredCategory("GPU", () => _computer.IsGpuEnabled = true);
+
+                    // 内存硬件（SPD 读取）在部分机器上非常慢（可达数秒），放到最后补扫，避免阻塞其他类别
+                    if (!_computer.IsMemoryEnabled)
+                        EnableDeferredCategory("Memory", () => _computer.IsMemoryEnabled = true);
                 }
                 catch { }
             });
@@ -517,7 +518,14 @@ namespace LiteMonitor.src.SystemServices
                     }
                     else if (key.StartsWith("CPU", StringComparison.OrdinalIgnoreCase)) cpu = true;
                     else if (key.StartsWith("GPU", StringComparison.OrdinalIgnoreCase)) gpu = true;
-                    else if (key.StartsWith("MEM", StringComparison.OrdinalIgnoreCase)) mem = true;
+                    // 首屏只需要 MEM.Load 时无需打开 LHM 的内存硬件：
+                    // 该值由 Windows 性能计数器 / GlobalMemoryStatusEx 提供，而 LHM 内存硬件
+                    // 在部分机器上会读取 SPD（耗时 4 秒以上），会明显拖慢首屏。
+                    // 其余 MEM.* 键（未来扩展）仍按需启用内存硬件。
+                    else if (key.StartsWith("MEM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!key.Equals("MEM.Load", StringComparison.OrdinalIgnoreCase)) mem = true;
+                    }
                     else if (key.StartsWith("NET", StringComparison.OrdinalIgnoreCase) ||
                              key.StartsWith("DATA", StringComparison.OrdinalIgnoreCase)) net = true;
                     else if (key.StartsWith("DISK", StringComparison.OrdinalIgnoreCase)) storage = true;

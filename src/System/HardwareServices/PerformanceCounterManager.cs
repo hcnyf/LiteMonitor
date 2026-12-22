@@ -37,6 +37,25 @@ namespace LiteMonitor.src.SystemServices
         private float _cpuBaseFreq = 0;   // CPU 基准频率 (MHz)
         private float _totalMemoryMB = 0; // 物理内存总量 (MB)
 
+        // --- 启动阶段快速兜底 (不依赖 PerformanceCounter / LHM，立即可用) ---
+        private readonly object _fastCpuLock = new object();
+        private bool _fastCpuPrimed = false;
+        private long _fastCpuLastIdle = 0;
+        private long _fastCpuLastKernel = 0;
+        private long _fastCpuLastUser = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME
+        {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+            public long ToInt64() => ((long)dwHighDateTime << 32) | dwLowDateTime;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetSystemTimes(out FILETIME idleTime, out FILETIME kernelTime, out FILETIME userTime);
+
         /// <summary>
         /// 标记计数器是否已完成初始化和预热。
         /// </summary>
@@ -53,6 +72,9 @@ namespace LiteMonitor.src.SystemServices
         /// </summary>
         public void InitializeAsync()
         {
+            // 先同步记录一次系统时间基线（微秒级，不阻塞 UI），首个刷新周期即可算出 CPU 占用率
+            PrimeFastCpuLoad();
+
             Task.Run(() =>
             {
                 try
@@ -66,47 +88,37 @@ namespace LiteMonitor.src.SystemServices
                     // CPU 负载：使用 Processor Information 类别 (Win8+ 推荐)，兼容性更好
                     // [Fix] 使用 "% Processor Utility" 而非 "% Processor Time"
                     // 任务管理器在 Win8+ 显示的是 "Utility" (考虑睿频)，而非 "Time"
-                    _cpuLoadCounter = CreateCounter("Processor Information", "% Processor Utility", "_Total");
-
+                    // [Optimization] 构造计数器后立即预热一次；无效/缺失的计数器在这一步丢弃，
+                    // 不再逐个调用缓慢的 PerformanceCounterCategory.Exists（在部分机器上每次可达数百毫秒）。
+                    _cpuLoadCounter = WarmCounter(CreateCounter("Processor Information", "% Processor Utility", "_Total"));
                     if (_cpuLoadCounter == null)
-                        _cpuLoadCounter = CreateCounter("Processor Information", "% Processor Time", "_Total"); // 回退1
-
-                    if (_cpuLoadCounter == null) 
-                        _cpuLoadCounter = CreateCounter("Processor", "% Processor Time", "_Total"); // 旧系统回退
+                        _cpuLoadCounter = WarmCounter(CreateCounter("Processor Information", "% Processor Time", "_Total")); // 回退1
+                    if (_cpuLoadCounter == null)
+                        _cpuLoadCounter = WarmCounter(CreateCounter("Processor", "% Processor Time", "_Total")); // 旧系统回退
 
                     // CPU 频率：优先读取 Windows 直接频率，旧系统缺失时再走百分比换算
-                    _cpuActualFreqCounter = CreateCounter("Processor Information", "Actual Frequency", "_Total");
-                    _cpuProcessorFreqCounter = CreateCounter("Processor Information", "Processor Frequency", "_Total");
-                    _cpuFreqCounter = CreateCounter("Processor Information", "% Processor Performance", "_Total");
-                    if (_cpuFreqCounter == null) 
-                        _cpuFreqCounter = CreateCounter("Processor", "% Processor Performance", "_Total");
+                    _cpuActualFreqCounter = WarmCounter(CreateCounter("Processor Information", "Actual Frequency", "_Total"));
+                    _cpuProcessorFreqCounter = WarmCounter(CreateCounter("Processor Information", "Processor Frequency", "_Total"));
+                    _cpuFreqCounter = WarmCounter(CreateCounter("Processor Information", "% Processor Performance", "_Total"));
+                    if (_cpuFreqCounter == null)
+                        _cpuFreqCounter = WarmCounter(CreateCounter("Processor", "% Processor Performance", "_Total"));
 
                     // 内存：只读取"可用内存"，通过 (总内存 - 可用) 计算占用，比直接读占用率更准
-                    _ramAvailableCounter = CreateCounter("Memory", "Available MBytes");
+                    _ramAvailableCounter = WarmCounter(CreateCounter("Memory", "Available MBytes"));
 
                     // 磁盘：读取物理磁盘总和 (_Total)
-                    _diskReadCounter = CreateCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total");
-                    _diskWriteCounter = CreateCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total");
-                    _diskActiveCounter = CreateCounter("PhysicalDisk", "% Disk Time", "_Total"); // 任务管理器里的磁盘%
+                    _diskReadCounter = WarmCounter(CreateCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total"));
+                    _diskWriteCounter = WarmCounter(CreateCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total"));
+                    _diskActiveCounter = WarmCounter(CreateCounter("PhysicalDisk", "% Disk Time", "_Total")); // 任务管理器里的磁盘%
 
                     // 系统：运行时间
-                    _uptimeCounter = CreateCounter("System", "System Up Time");
-
-                    // SMB (内网流量)：使用 SMB Client/Server Shares 类别
-                    // Client: Read/Write Bytes/sec
-                    _smbClientReadCounter = CreateCounter("SMB Client Shares", "Read Bytes/sec", "_Total");
-                    _smbClientWriteCounter = CreateCounter("SMB Client Shares", "Write Bytes/sec", "_Total");
-
-                    // Server: Received/Sent Bytes/sec
-                    _smbServerReadCounter = CreateCounter("SMB Server Shares", "Received Bytes/sec", "_Total");
-                    _smbServerWriteCounter = CreateCounter("SMB Server Shares", "Sent Bytes/sec", "_Total");
+                    _uptimeCounter = WarmCounter(CreateCounter("System", "System Up Time"));
 
                     // 3. ★关键步骤★：预热 (Pre-warming)
                     // PerformanceCounter 的机制是计算两次采样的时间差。
                     // 第一次调用 NextValue() 永远返回 0。
                     // 必须在这里先读一次，这样用户在 UI 上第一次看到数据时就是有值的。
                     // [Fix] 使用 SafeRead 代替直接调用 NextValue，防止某个计数器崩溃导致整个初始化失败 (#268)
-                    
                     SafeRead(_cpuLoadCounter);
                     SafeRead(_cpuActualFreqCounter);
                     SafeRead(_cpuProcessorFreqCounter);
@@ -116,13 +128,24 @@ namespace LiteMonitor.src.SystemServices
                     SafeRead(_diskWriteCounter);
                     SafeRead(_diskActiveCounter);
                     SafeRead(_uptimeCounter);
-                    
-                    SafeRead(_smbClientReadCounter);
-                    SafeRead(_smbClientWriteCounter);
-                    SafeRead(_smbServerReadCounter);
-                    SafeRead(_smbServerWriteCounter);
 
                     IsInitialized = true;
+
+                    // SMB 计数器放到 IsInitialized 之后初始化：
+                    // 某些系统缺少 "SMB Client Shares" 类别，构造该计数器需要等待约 1 秒才抛异常，
+                    // 不能让它拖慢 CPU/内存/磁盘等常规计数器的就绪。
+                    try
+                    {
+                        _smbClientReadCounter = WarmCounter(CreateCounter("SMB Client Shares", "Read Bytes/sec", "_Total"));
+                        _smbClientWriteCounter = WarmCounter(CreateCounter("SMB Client Shares", "Write Bytes/sec", "_Total"));
+                        _smbServerReadCounter = WarmCounter(CreateCounter("SMB Server Shares", "Received Bytes/sec", "_Total"));
+                        _smbServerWriteCounter = WarmCounter(CreateCounter("SMB Server Shares", "Sent Bytes/sec", "_Total"));
+                        SafeRead(_smbClientReadCounter);
+                        SafeRead(_smbClientWriteCounter);
+                        SafeRead(_smbServerReadCounter);
+                        SafeRead(_smbServerWriteCounter);
+                    }
+                    catch { }
                 }
                 catch
                 {
@@ -132,6 +155,100 @@ namespace LiteMonitor.src.SystemServices
             });
         }
 
+        /// <summary>同步记录系统时间基线，供 GetCpuLoadFast 计算启动阶段 CPU 占用率。</summary>
+        public void PrimeFastCpuLoad()
+        {
+            try
+            {
+                lock (_fastCpuLock)
+                {
+                    if (_fastCpuPrimed) return;
+                    if (GetSystemTimes(out var idle, out var kernel, out var user))
+                    {
+                        _fastCpuLastIdle = idle.ToInt64();
+                        _fastCpuLastKernel = kernel.ToInt64();
+                        _fastCpuLastUser = user.ToInt64();
+                        _fastCpuPrimed = true;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 基于 GetSystemTimes 的轻量 CPU 占用率（不依赖性能计数器/硬件驱动，启动阶段立即可用）。
+        /// </summary>
+        public float? GetCpuLoadFast()
+        {
+            try
+            {
+                lock (_fastCpuLock)
+                {
+                    if (!GetSystemTimes(out var idle, out var kernel, out var user)) return null;
+
+                    long idleNow = idle.ToInt64();
+                    long kernelNow = kernel.ToInt64();
+                    long userNow = user.ToInt64();
+
+                    if (!_fastCpuPrimed)
+                    {
+                        _fastCpuLastIdle = idleNow;
+                        _fastCpuLastKernel = kernelNow;
+                        _fastCpuLastUser = userNow;
+                        _fastCpuPrimed = true;
+                        return null;
+                    }
+
+                    long dIdle = idleNow - _fastCpuLastIdle;
+                    long dKernel = kernelNow - _fastCpuLastKernel;
+                    long dUser = userNow - _fastCpuLastUser;
+
+                    _fastCpuLastIdle = idleNow;
+                    _fastCpuLastKernel = kernelNow;
+                    _fastCpuLastUser = userNow;
+
+                    long total = dKernel + dUser; // kernel 时间已包含 idle 时间
+                    if (dIdle < 0 || total <= 0) return null;
+
+                    double busy = total - dIdle;
+                    if (busy < 0) busy = 0;
+                    double load = busy / total * 100.0;
+                    if (load > 100.0) load = 100.0;
+                    return (float)load;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 基于 GlobalMemoryStatusEx 的轻量内存数据（不依赖性能计数器/LHM，启动阶段立即可用）。
+        /// </summary>
+        public (float? Load, float? UsedGB) GetMemoryDataFast()
+        {
+            try
+            {
+                var memStatus = new MEMORYSTATUSEX();
+                if (!GlobalMemoryStatusEx(memStatus)) return (null, null);
+
+                ulong totalPhys = memStatus.ullTotalPhys;
+                if (totalPhys == 0) return (null, null);
+
+                if (_totalMemoryMB <= 0)
+                    _totalMemoryMB = totalPhys / 1024f / 1024f;
+
+                float load = (1f - (float)memStatus.ullAvailPhys / (float)totalPhys) * 100f;
+                float usedGB = (totalPhys - memStatus.ullAvailPhys) / 1024f / 1024f / 1024f;
+                return (load, usedGB);
+            }
+            catch
+            {
+                return (null, null);
+            }
+        }
+
         /// <summary>
         /// 安全创建计数器的辅助方法
         /// </summary>
@@ -139,13 +256,30 @@ namespace LiteMonitor.src.SystemServices
         {
             try
             {
-                if (!PerformanceCounterCategory.Exists(category)) return null;
-                return string.IsNullOrEmpty(instance) 
-                    ? new PerformanceCounter(category, counter) 
+                // 注意：不调用 PerformanceCounterCategory.Exists —— 该 API 在部分机器上非常慢
+                // （每个类别数百毫秒），而无效计数器会在 WarmCounter/SafeRead 的 NextValue 中被捕获。
+                return string.IsNullOrEmpty(instance)
+                    ? new PerformanceCounter(category, counter)
                     : new PerformanceCounter(category, counter, instance);
             }
             catch
             {
+                return null;
+            }
+        }
+
+        /// <summary>预热一次并验证计数器可用；失败则释放并返回 null。</summary>
+        private PerformanceCounter? WarmCounter(PerformanceCounter? pc)
+        {
+            if (pc == null) return null;
+            try
+            {
+                pc.NextValue();
+                return pc;
+            }
+            catch
+            {
+                try { pc.Dispose(); } catch { }
                 return null;
             }
         }
@@ -242,7 +376,8 @@ namespace LiteMonitor.src.SystemServices
                 float usedGB = usedMB / 1024f;
                 return (load, usedGB);
             }
-            return (null, null);
+            // 性能计数器尚未就绪/不可用时退回 Win32 API（特别是启动阶段）
+            return GetMemoryDataFast();
         }
 
         public float? GetDiskRead() => SafeRead(_diskReadCounter);
@@ -330,6 +465,8 @@ namespace LiteMonitor.src.SystemServices
             _smbClientWriteCounter?.Dispose();
             _smbServerReadCounter?.Dispose();
             _smbServerWriteCounter?.Dispose();
+
+            IsInitialized = false;
         }
 
         // --- Win32 API 内存结构体定义 ---

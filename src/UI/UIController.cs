@@ -51,6 +51,10 @@ namespace LiteMonitor
             _timer.Start();
 
             ApplyTheme(_cfg.Skin);
+
+            // [Optimization] 启动阶段先用较短刷新周期，尽快把系统 API 兜底数据画到界面上；
+            // 硬件扫描完成后（OnMonitorInitialized / Tick）再恢复用户设置的 RefreshMs。
+            _timer.Interval = Math.Min(Math.Max(80, _cfg.RefreshMs), 200);
         }
 
         public float GetCurrentDpiScale()
@@ -183,6 +187,12 @@ namespace LiteMonitor
         {
             if (_dragging || _busy) return;
             _busy = true;
+
+            if (_mon.IsInitialHardwareReady)
+            {
+                int normalInterval = Math.Max(80, _cfg.RefreshMs);
+                if (_timer.Interval != normalInterval) _timer.Interval = normalInterval;
+            }
 
             try
             {
@@ -529,6 +539,9 @@ namespace LiteMonitor
         {
             try
             {
+                // 硬件就绪：恢复用户设置的正常刷新周期
+                _timer.Interval = Math.Max(80, _cfg.RefreshMs);
+
                 void Fire()
                 {
                     if (!_form.IsDisposed) Tick();

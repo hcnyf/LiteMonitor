@@ -221,6 +221,32 @@ namespace LiteMonitor.src.SystemServices
         {
             if (_lastValidMap.TryGetValue(key, out float lastVal)) return lastVal;
 
+            // [Optimization] 启动阶段优先使用轻量系统 API / 原生网卡计数：
+            // 此时 LHM 尚未 Open 完成（内存硬件开启 SPD 时可能耗时数秒），
+            // PerformanceCounter 初始化在部分机器上也会耗时 1 秒以上。
+            if (key == "CPU.Load")
+            {
+                var fastCpu = _perfManager.GetCpuLoadFast();
+                if (fastCpu.HasValue) return Math.Clamp(fastCpu.Value, 0f, 100f);
+            }
+
+            if (key == "MEM.Load")
+            {
+                var fastMem = _perfManager.GetMemoryDataFast();
+                if (fastMem.Load.HasValue)
+                {
+                    if (Settings.DetectedRamTotalGB <= 0 && _perfManager.TotalMemoryGB > 0.1f)
+                        Settings.DetectedRamTotalGB = _perfManager.TotalMemoryGB;
+                    return fastMem.Load.Value;
+                }
+            }
+
+            if (key == "NET.Up" || key == "NET.Down")
+            {
+                var netVal = _networkManager.GetStartupValue(key, _cfg);
+                if (netVal.HasValue) return netVal.Value;
+            }
+
             bool useCounter = _cfg.UseWinPerCounters && _perfManager.IsInitialized;
             if (!useCounter) return null;
 
@@ -337,8 +363,8 @@ namespace LiteMonitor.src.SystemServices
 
                     // 6. 内存
                     case "MEM.Load":
-                        if (useCounter)
                         {
+                            // 优先走性能计数器；未就绪时会自动退回 GlobalMemoryStatusEx（不再依赖 LHM 内存硬件）
                             var memData = _perfManager.GetMemoryData();
                             if (memData.Load.HasValue)
                             {
