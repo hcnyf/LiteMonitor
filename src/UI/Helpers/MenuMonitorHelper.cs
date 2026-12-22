@@ -325,9 +325,9 @@ namespace LiteMonitor.src.UI.Helpers
                     }
                     else if (g.Key == "NET")
                     {
-                        // [需求] 直接用「首选网卡」标题，并直接把网卡选择项列在该菜单下
+                        // [需求] 直接用「🌐 首选网卡」标题，并直接把网卡选择项列在该菜单下
                         // （不再显示「上传/下载」监控项，也不再套一层「首选网卡」子菜单）
-                        var netRoot = new ToolStripMenuItem(LanguageManager.T("Menu.NetworkSource"));
+                        var netRoot = new ToolStripMenuItem("🌐 " + LanguageManager.T("Menu.NetworkSource"));
                         AddNetworkSourceItems(netRoot, cfg, ui, form);
                         monitorRoot.DropDownItems.Add(netRoot);
                     }
