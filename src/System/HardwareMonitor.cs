@@ -498,7 +498,7 @@ namespace LiteMonitor.src.SystemServices
             {
                 try
                 {
-                    if (hw.SubHardware.Count > 0) UpdateWithSubHardware(hw);
+                    if (hw.SubHardware.Length > 0) UpdateWithSubHardware(hw);
                     else hw.Update();
                 }
                 catch { }
