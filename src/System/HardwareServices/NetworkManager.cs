@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Threading;
 using LibreHardwareMonitor.Hardware;
 using LiteMonitor.src.Core;
 using Debug = System.Diagnostics.Debug;
@@ -19,6 +20,10 @@ namespace LiteMonitor.src.SystemServices
             public long LastNativeUpload;
             public long LastNativeDownload;
             public DateTime LastMatchAttempt = DateTime.MinValue;
+
+            // 原生 IPv4 计数（仅用于检测 LHM 网卡对象是否已失效）
+            public long LastV4Upload;
+            public long LastV4Download;
             
             // 缓存 LHM 传感器
             public ISensor? CachedUpSensor;
@@ -33,6 +38,17 @@ namespace LiteMonitor.src.SystemServices
         private static string _staticIPCache = "";// [修改] 增加IP静态缓存，切换主题/重启服务时不丢失，解决闪烁问题
         private static DateTime _lastIPCheckTime = DateTime.MinValue; // 上次检查IP的时间
         private volatile bool _shouldResetAdapters = false; // [Fix #287] 网络变更标记
+
+        // [Fix] LHM 网卡对象失效检测（休眠唤醒后原生计数在走但 LHM 吞吐恒 0）
+        private int _staleSensorFlag = 0;
+        private int _staleStrikes = 0;
+        private DateTime _lastWatchdogReload = DateTime.MinValue;
+
+        // [Fix] 网卡真实身份缓存：通过 LHM 硬件 Identifier 里的网卡 GUID 映射到系统 NetworkInterface，
+        // 用来识别隐藏的虚拟网卡（如 «本地连接* N» = Microsoft Wi-Fi Direct Virtual Adapter）
+        private readonly Dictionary<string, NetworkInterface> _nicById = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _nicCacheLock = new();
+        private DateTime _nicCacheTime = DateTime.MinValue;
 
         // ★★★ 依赖注入：性能计数器 (用于获取 SMB 流量) ★★★
         private readonly PerformanceCounterManager _perfManager;
@@ -54,6 +70,37 @@ namespace LiteMonitor.src.SystemServices
         {
             _netStates.Clear();
             _cachedNetHw = null;
+            _nicCacheTime = DateTime.MinValue;
+            _staleStrikes = 0;
+            _lastWatchdogReload = DateTime.MinValue;
+            Interlocked.Exchange(ref _staleSensorFlag, 0);
+        }
+
+        /// <summary>
+        /// 供硬件监控层轮询：LHM 网速传感器是否被判定为失效（需要重载 LHM 网卡对象）。
+        /// </summary>
+        public bool TakeStaleSensorFlag() => Interlocked.Exchange(ref _staleSensorFlag, 0) != 0;
+
+        /// <summary>
+        /// 处理网络变更标记：清掉所有已缓存的原生网卡匹配，让它们立即重新枚举/匹配。
+        /// 旧代码只在 GetCurrentIP 里处理，IP 监控项未启用时这个重置永远不会发生。
+        /// </summary>
+        private void ApplyPendingAdapterReset()
+        {
+            if (!_shouldResetAdapters) return;
+            try
+            {
+                foreach (var state in _netStates.Values)
+                {
+                    state.NativeAdapter = null;
+                    state.LastMatchAttempt = DateTime.MinValue;
+                    state.LastV4Upload = 0;
+                    state.LastV4Download = 0;
+                }
+                _staleStrikes = 0;
+                _shouldResetAdapters = false;
+            }
+            catch { }
         }
 
         // ===========================================================
@@ -61,9 +108,20 @@ namespace LiteMonitor.src.SystemServices
         // ===========================================================
         public void ProcessUpdate(IHardware hw, Settings cfg, double timeDelta, bool isSlowScanTick)
         {
+            // [Fix] 网络变更后即使 GetCurrentIP 没被调用，也要让旧的原生网卡匹配失效并立即重建
+            ApplyPendingAdapterReset();
+
             bool isTarget = (_cachedNetHw != null && hw == _cachedNetHw) ||
                             (hw.Name == cfg.LastAutoNetwork) ||
                             (hw.Name == cfg.PreferredNetwork);
+
+            // [Fix] 虚拟/未连接的网卡（如隐藏的 Microsoft Wi-Fi Direct Virtual Adapter）不应作为采样目标。
+            // 显式首选（PreferredNetwork）除外：那是用户明确指定的。
+            if (isTarget && hw.Name != cfg.PreferredNetwork && IsUnusableNetworkHardware(hw))
+            {
+                if (ReferenceEquals(_cachedNetHw, hw)) _cachedNetHw = null;
+                isTarget = false;
+            }
 
             bool isStartupPhase = (DateTime.Now - _startTime).TotalSeconds < 3;
 
@@ -72,7 +130,7 @@ namespace LiteMonitor.src.SystemServices
                 hw.Update();
                 AccumulateTraffic(hw, cfg, timeDelta);
             }
-            else if (isStartupPhase || IsVirtualNetwork(hw.Name))
+            else if (isStartupPhase || IsUnusableNetworkHardware(hw))
             {
                 return;
             }
@@ -87,22 +145,7 @@ namespace LiteMonitor.src.SystemServices
         {
             // [Fix #287] 如果网络发生了变更，强制重置所有网卡状态
             // 这会迫使 MatchNativeNetworkAdapter 重新寻找最新的 NetworkInterface 实例 (获取正确的新IP)
-            if (_shouldResetAdapters)
-            {
-                try
-                {
-                    foreach (var state in _netStates.Values)
-                    {
-                        state.NativeAdapter = null;
-                        state.LastMatchAttempt = DateTime.MinValue; // 允许立即重新匹配
-                    }
-                    _shouldResetAdapters = false;
-                }
-                catch 
-                { 
-                    // 忽略并发修改异常，保留标志位下次重试
-                }
-            }
+            ApplyPendingAdapterReset();
 
             // 1. 缓存保护：只有当缓存了【有效IP】且距离上次检查不到 30 秒时，才直接返回
             // 关键修改：如果 _staticIPCache 是空的，忽略时间限制，强制重试
@@ -220,7 +263,8 @@ namespace LiteMonitor.src.SystemServices
             if (_cachedNetHw != null)
             {
                 // ★★★ 【修复 1】存活检查：如果缓存的硬件对象已经不在当前的硬件列表中（已失效），强制丢弃 ★★★
-                if (!computer.Hardware.Contains(_cachedNetHw))
+                // [Fix] 同时丢弃已变成虚拟/未连接的网卡，避免继续展示恒 0 的虚拟网卡
+                if (!computer.Hardware.Contains(_cachedNetHw) || IsUnusableNetworkHardware(_cachedNetHw))
                 {
                     _cachedNetHw = null;
                 }
@@ -241,7 +285,9 @@ namespace LiteMonitor.src.SystemServices
             {
                 // 尝试直接找上次记住的网卡
                 var savedHw = computer.Hardware.FirstOrDefault(h => h.Name == cfg.LastAutoNetwork);
-                if (savedHw != null)
+                // [Fix] 记住的网卡若是虚拟/未连接（如旧版本误记成「本地连接* 1」），不能直接沿用，
+                // 否则会把它当成唯一候选、永远显示 0.00。
+                if (savedHw != null && !IsUnusableNetworkHardware(savedHw))
                 {
                     // 找到了！直接设为缓存，跳过全盘扫描
                     _cachedNetHw = savedHw;
@@ -257,7 +303,8 @@ namespace LiteMonitor.src.SystemServices
 
             foreach (var hw in computer.Hardware.Where(h => h.HardwareType == HardwareType.Network))
             {
-                double penalty = IsVirtualNetwork(hw.Name) ? -1e9 : 0;
+                // [Fix] 用真实网卡信息（Description / 连接状态）判定虚拟网卡，而非仅凭连接名
+                double penalty = IsUnusableNetworkHardware(hw) ? -1e9 : 0;
                 ISensor? up = null, down = null;
                 foreach (var s in hw.Sensors)
                 {
@@ -275,8 +322,8 @@ namespace LiteMonitor.src.SystemServices
                 }
             }
 
-            // D. 更新缓存
-            if (bestHw != null)
+            // D. 更新缓存（只接受可用的真实网卡；别把自动选优锁到虚拟/未连接网卡上）
+            if (bestHw != null && bestScore > -1e8)
             {
                 _cachedNetHw = bestHw;
                 _lastNetScan = DateTime.Now;
@@ -286,14 +333,15 @@ namespace LiteMonitor.src.SystemServices
                 {
                     cfg.LastAutoNetwork = bestHw.Name;
                 }
+
+                // E. 返回
+                if (bestTarget?.Value is float v && !float.IsNaN(v))
+                {
+                    lock (syncLock) lastValidMap[key] = v;
+                    return v;
+                }
             }
 
-            // E. 返回
-            if (bestTarget?.Value is float v && !float.IsNaN(v))
-            {
-                lock (syncLock) lastValidMap[key] = v;
-                return v;
-            }
             lock (syncLock) { if (lastValidMap.TryGetValue(key, out var last)) return last; }
             return null;
         }
@@ -347,6 +395,9 @@ namespace LiteMonitor.src.SystemServices
 
             // B. 原生精准值
             MatchNativeNetworkAdapter(hw.Name, state);
+
+            // [Fix] 健康检测：原生 IPv4 计数在走但 LHM 吞吐恒 0 → LHM 网卡对象已失效（休眠唤醒后常见）
+            DetectStaleLhmSensor(state, lhmUpDelta, lhmDownDelta);
             
             bool nativeValid = false;
             long nativeUpDelta = 0;
@@ -516,6 +567,10 @@ namespace LiteMonitor.src.SystemServices
                 var stats = nic.GetIPStatistics();
                 state.LastNativeUpload = stats.BytesSent;
                 state.LastNativeDownload = stats.BytesReceived;
+                // [Fix] 初始化 IPv4 基线，避免首次采样被误判成"原生有流量但 LHM 为 0"
+                var v4 = nic.GetIPv4Statistics();
+                state.LastV4Upload = v4.BytesSent;
+                state.LastV4Download = v4.BytesReceived;
             }
             catch { state.NativeAdapter = null; }
         }
@@ -529,8 +584,113 @@ namespace LiteMonitor.src.SystemServices
             return false;
         }
 
+        // ===========================================================
+        // [Fix] 网卡真实身份解析 & 虚拟/未连接网卡判定
+        // ===========================================================
+        private static string? TryGetNicId(IHardware hw)
+        {
+            try
+            {
+                string s = hw.Identifier.ToString();
+                int slash = s.LastIndexOf('/');
+                if (slash < 0 || slash >= s.Length - 1) return null;
+                return Uri.UnescapeDataString(s.Substring(slash + 1));
+            }
+            catch { return null; }
+        }
+
+        private void EnsureNicCache()
+        {
+            lock (_nicCacheLock)
+            {
+                if ((DateTime.Now - _nicCacheTime).TotalSeconds < 30) return;
+                _nicCacheTime = DateTime.Now;
+                try
+                {
+                    var fresh = new Dictionary<string, NetworkInterface>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        fresh[nic.Id] = nic;
+                    }
+                    _nicById.Clear();
+                    foreach (var kv in fresh) _nicById[kv.Key] = kv.Value;
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// 判定一块 LHM 网络硬件是否「不可用」：虚拟适配器（如隐藏的 Microsoft Wi-Fi Direct
+        /// Virtual Adapter，连接名通常是「本地连接* N」）或当前未连接（OperationalStatus != Up）。
+        /// 它们读数恒为 0，不能作为自动选优候选，否则会把显示永久锁死在 0.00KB/s。
+        /// </summary>
+        private bool IsUnusableNetworkHardware(IHardware hw)
+        {
+            if (IsVirtualNetwork(hw.Name)) return true;
+
+            EnsureNicCache();
+            string? id = TryGetNicId(hw);
+            if (id == null) return false;
+
+            NetworkInterface? nic;
+            lock (_nicCacheLock) _nicById.TryGetValue(id, out nic);
+            if (nic == null) return false;
+
+            if (IsVirtualNetwork(nic.Description ?? "") || IsVirtualNetwork(nic.Name ?? "")) return true;
+            if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
+            if (nic.OperationalStatus != OperationalStatus.Up) return true;
+
+            return false;
+        }
+
+        /// <summary>
+        /// 健康检测：原生 IPv4 计数持续在增长，而 LHM 的吞吐传感器读数恒为 0，
+        /// 说明 LHM 内部缓存的 NetworkInterface 已失效（典型场景：系统休眠/待机唤醒后）。
+        /// 连续命中 3 次后置位标志，由硬件监控层自动重载 LHM（重建网卡对象）。
+        /// </summary>
+        private void DetectStaleLhmSensor(NetworkState state, long lhmUpDelta, long lhmDownDelta)
+        {
+            if (state.NativeAdapter == null) { _staleStrikes = 0; return; }
+            // LHM 传感器本身不存在时不判定为"失效"（那是映射问题，不是网卡对象失效）
+            if (state.CachedUpSensor == null && state.CachedDownSensor == null) { _staleStrikes = 0; return; }
+
+            try
+            {
+                var v4 = state.NativeAdapter.GetIPv4Statistics();
+                long cUp = v4.BytesSent;
+                long cDown = v4.BytesReceived;
+                long dUp = cUp >= state.LastV4Upload ? cUp - state.LastV4Upload : 0;
+                long dDown = cDown >= state.LastV4Download ? cDown - state.LastV4Download : 0;
+                state.LastV4Upload = cUp;
+                state.LastV4Download = cDown;
+                long v4Delta = dUp + dDown;
+
+                if (v4Delta > 51200 && (lhmUpDelta + lhmDownDelta) == 0)
+                {
+                    _staleStrikes++;
+                    if (_staleStrikes >= 3 && (DateTime.Now - _lastWatchdogReload).TotalMinutes >= 2)
+                    {
+                        _staleStrikes = 0;
+                        _lastWatchdogReload = DateTime.Now;
+                        Interlocked.Exchange(ref _staleSensorFlag, 1);
+                    }
+                }
+                else
+                {
+                    _staleStrikes = 0;
+                }
+            }
+            catch { _staleStrikes = 0; }
+        }
+
         private static readonly string[] _upKW = { "upload", "up", "sent", "send", "tx", "transmit" };
         private static readonly string[] _downKW = { "download", "down", "received", "receive", "rx" };
-        private static readonly string[] _virtualNicKW = { "virtual", "vmware", "hyper-v", "hyper v", "vbox", "loopback", "tunnel", "tap", "tun", "bluetooth", "zerotier", "tailscale", "wan miniport" };
+        private static readonly string[] _virtualNicKW = {
+            "virtual", "vmware", "hyper-v", "hyper v", "vbox", "virtualbox",
+            "loopback", "tunnel", "tap", "tun", "bluetooth", "zerotier", "tailscale",
+            "wan miniport", "wi-fi direct", "wifi direct", "wfd",
+            "pseudo", "teredo", "isatap", "6to4", "ip-https", "kernel debug", "npcap"
+        };
     }
 }

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices; // ★★★ 新增：引用用于内存修剪的库
 using System.Reflection; // ★★★ 新增：用于反射关闭历史记录
+using System.Net.NetworkInformation;
+using Microsoft.Win32;
 using LibreHardwareMonitor.Hardware;
 using LiteMonitor.src.Core;
 using System.Linq;
@@ -39,6 +41,8 @@ namespace LiteMonitor.src.SystemServices
         private volatile bool _isReloading = false;
         private volatile bool _isOpening = false;
         private bool _gpuMapRepairAttempted = false;
+        // [Fix] 自动重载节流（电源恢复 / 网络恢复 / 网速传感器失效）
+        private long _lastAutoReloadTick = 0;
 
         // 计时器相关
         private long _tickCounter = 0;
@@ -105,9 +109,18 @@ namespace LiteMonitor.src.SystemServices
                 _diskManager, 
                 _fpsCounter, 
                 _perfCounterManager, 
-                _lock, 
+                _lock,
                 _lastValidMap
             );
+
+            // ★★★ [Fix] 监听系统唤醒 / 网络恢复：休眠后 LHM 缓存的网卡对象会失效（网速恒 0），
+            // 必须在恢复时重开 LHM，而不是只重置原生适配器。
+            try
+            {
+                SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            }
+            catch { }
 
             // 3. 异步启动 (唯一优化：不卡UI)
             InitializeAsync();
@@ -257,6 +270,12 @@ namespace LiteMonitor.src.SystemServices
             }
             catch { }
 
+            // [Fix] 网速传感器失效（原生 IPv4 有流量但 LHM 吞吐恒 0）→ 自动重载网卡对象
+            if (_networkManager.TakeStaleSensorFlag() && !_isReloading)
+            {
+                RequestAutoReload("NetworkSensorStale", 500);
+            }
+
             // [Fix #290] 硬件故障自动恢复
             // 如果检测到 GPU 丢失或驱动崩溃，触发安全重载以刷新硬件列表
             if (needsReload && !_isReloading)
@@ -284,6 +303,13 @@ namespace LiteMonitor.src.SystemServices
 
         public void Dispose()
         {
+            try
+            {
+                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            }
+            catch { }
+
             // ★★★ 核心修复：加锁！防止与正在运行的 UpdateAll() 冲突 ★★★
             lock (_lock)
             {
@@ -467,6 +493,51 @@ namespace LiteMonitor.src.SystemServices
                 _cfg.IsAnyEnabled("CASE.Fan");
             
             return (forceAll, needCpu, needGpu, needMem, needNet, needDisk, needBat, needMobo, 0);
+        }
+
+        // =========================================================
+        // [Fix] 系统唤醒 / 网络恢复 / 网速传感器失效 → 自动重载 LHM
+        // =========================================================
+        private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                RequestAutoReload("PowerResume", 2000);
+            }
+        }
+
+        private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+        {
+            if (e.IsAvailable)
+            {
+                RequestAutoReload("NetworkAvailable", 1200);
+            }
+        }
+
+        private void RequestAutoReload(string reason, int delayMs)
+        {
+            long now = Environment.TickCount64;
+            long last = Interlocked.Read(ref _lastAutoReloadTick);
+            if (now - last < 10000) return;              // 10 秒节流，避免频繁重载
+            if (_isReloading) return;
+            if (Interlocked.CompareExchange(ref _lastAutoReloadTick, now, last) != last) return;
+
+            _isReloading = true;
+            System.Diagnostics.Debug.WriteLine($"[HardwareMonitor] Auto reload requested: {reason}");
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(delayMs);
+                    ReloadComputerSafe();
+                }
+                catch { }
+                finally
+                {
+                    _isReloading = false;
+                }
+            });
         }
 
         private void ReloadComputerSafe()
