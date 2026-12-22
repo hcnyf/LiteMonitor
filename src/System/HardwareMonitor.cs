@@ -64,33 +64,25 @@ namespace LiteMonitor.src.SystemServices
             Instance = this;
 
             // 1. 初始化 Computer
-            // [Optimization] 首轮只打开当前"显示项"真正用到的硬件类别，其余类别等首屏数据出来后再后台补扫。
-            bool needGpu = cfg.IsAnyEnabled("GPU");
-            bool needMem = cfg.IsAnyEnabled("MEM");
-            bool needNet = cfg.IsAnyEnabled("NET") || cfg.IsAnyEnabled("DATA");
-            bool needStorage = cfg.IsAnyEnabled("DISK");
-            bool needBattery = cfg.IsAnyEnabled("BAT");
-            bool needMobo = cfg.IsAnyEnabled("MOBO") || cfg.IsAnyEnabled("CPU.Fan") || cfg.IsAnyEnabled("CPU.Pump") || cfg.IsAnyEnabled("CASE.Fan");
+            // [Optimization] 首屏只启用「settings.json 里的显示项」用到的硬件类别，
+            // 其余类别等首屏数据出来后由后台补扫（不再写死）。
+            var initialNeeds = GetInitialHardwareNeeds(cfg);
             bool needController = ShouldEnableController();
 
             _computer = new Computer()
             {
-                // 必须始终为 true。如果依赖 IsAnyEnabled("")，当用户未开启任何 CPU 监控项时，
-                // LHM 将不会初始化 CPU 节点，后续 Intel 核显等也依赖 CPU 节点。
-                IsCpuEnabled = true, 
-                
-                IsGpuEnabled = needGpu,
-                IsMemoryEnabled = needMem,
-                IsNetworkEnabled = needNet,
-                IsStorageEnabled = needStorage,
-                IsMotherboardEnabled = needMobo,
-                
+                IsCpuEnabled = initialNeeds.Cpu,
+                IsGpuEnabled = initialNeeds.Gpu,
+                IsMemoryEnabled = initialNeeds.Memory,
+                IsNetworkEnabled = initialNeeds.Network,
+                IsStorageEnabled = initialNeeds.Storage,
+                IsMotherboardEnabled = initialNeeds.Motherboard,
+
                 // ★★★ 优化 T0：动态开启控制器扫描 ★★★
                 // 默认关闭以避免 USB 冲突，仅当需要风扇/水泵时开启
                 IsControllerEnabled = needController, 
 
-                // 开启电池监控
-                IsBatteryEnabled = needBattery,
+                IsBatteryEnabled = initialNeeds.Battery,
 
                 // 顺便确保 PSU 也关闭（通常不需要监控电源模块，除非是高端 Corsair 电源）
                 IsPsuEnabled = false
@@ -424,6 +416,10 @@ namespace LiteMonitor.src.SystemServices
                     // 让首屏先渲染/稳定一下
                     await Task.Delay(250).ConfigureAwait(false);
 
+                    // CPU 放在最前：GPU（Intel 核显组）依赖 CPU 节点
+                    if (!_computer.IsCpuEnabled)
+                        EnableDeferredCategory("CPU", () => _computer.IsCpuEnabled = true);
+
                     if (!_computer.IsMemoryEnabled)
                         EnableDeferredCategory("Memory", () => _computer.IsMemoryEnabled = true);
 
@@ -475,6 +471,67 @@ namespace LiteMonitor.src.SystemServices
             {
                 System.Diagnostics.Debug.WriteLine($"[HardwareMonitor] Deferred hardware '{name}' failed: {ex.Message}");
             }
+        }
+
+        private readonly struct InitialHardwareNeeds
+        {
+            public bool Cpu { get; init; }
+            public bool Gpu { get; init; }
+            public bool Memory { get; init; }
+            public bool Network { get; init; }
+            public bool Storage { get; init; }
+            public bool Battery { get; init; }
+            public bool Motherboard { get; init; }
+        }
+
+        /// <summary>
+        /// [Optimization] 从设置文件加载后的显示项（MonitorItems 中 VisibleInPanel/VisibleInTaskbar）
+        /// 推导首屏需要扫描的硬件类别，而不是写死固定列表。
+        /// </summary>
+        private static InitialHardwareNeeds GetInitialHardwareNeeds(Settings cfg)
+        {
+            bool cpu = false, gpu = false, mem = false, net = false, storage = false, battery = false, mobo = false;
+
+            var items = cfg.MonitorItems;
+            if (items != null)
+            {
+                foreach (var item in items)
+                {
+                    if (item == null || !(item.VisibleInPanel || item.VisibleInTaskbar)) continue;
+                    string key = item.Key ?? "";
+
+                    // 主板/风扇/水泵类（位于 SuperIO / Controller / 主板硬件树）
+                    if (key.StartsWith("MOBO", StringComparison.OrdinalIgnoreCase) ||
+                        key.StartsWith("CASE.Fan", StringComparison.OrdinalIgnoreCase) ||
+                        key.StartsWith("CPU.Fan", StringComparison.OrdinalIgnoreCase) ||
+                        key.StartsWith("CPU.Pump", StringComparison.OrdinalIgnoreCase))
+                    {
+                        mobo = true;
+                    }
+                    else if (key.StartsWith("CPU", StringComparison.OrdinalIgnoreCase)) cpu = true;
+                    else if (key.StartsWith("GPU", StringComparison.OrdinalIgnoreCase)) gpu = true;
+                    else if (key.StartsWith("MEM", StringComparison.OrdinalIgnoreCase)) mem = true;
+                    else if (key.StartsWith("NET", StringComparison.OrdinalIgnoreCase) ||
+                             key.StartsWith("DATA", StringComparison.OrdinalIgnoreCase)) net = true;
+                    else if (key.StartsWith("DISK", StringComparison.OrdinalIgnoreCase)) storage = true;
+                    else if (key.StartsWith("BAT", StringComparison.OrdinalIgnoreCase)) battery = true;
+                    // FPS / DASH.* / 插件项 不依赖 LHM 硬件类别
+                }
+            }
+
+            // LHM 的 Intel 核显组依赖 CPU 节点：显示 GPU 时同时启用 CPU
+            if (gpu) cpu = true;
+
+            return new InitialHardwareNeeds
+            {
+                Cpu = cpu,
+                Gpu = gpu,
+                Memory = mem,
+                Network = net,
+                Storage = storage,
+                Battery = battery,
+                Motherboard = mobo
+            };
         }
 
         // ★★★ [新增] 动态判断是否需要开启控制器 ★★★
